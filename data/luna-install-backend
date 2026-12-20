@@ -1,5 +1,5 @@
 #!/bin/sh
-# luna-install-backend — referencyjny backend instalacji Luny.
+# luna-install-backend — backend instalacji Luny (v1.8 hardened).
 #
 # Kontrakt wywołania ustala luna-installer:
 #   --mode erase|free|manual --disk /dev/sdX --filesystem ext4|btrfs|xfs
@@ -8,15 +8,8 @@
 #   --full-name "IMIĘ NAZWISKO" --locale pl_PL.UTF-8 --timezone Europe/Warsaw
 #   --keyboard-layout pl --keyboard-variant "" --keyboard-model pc105
 #   --autologin yes|no --root-mode locked|same|custom
-#   [--root-partition /dev/... --efi-partition /dev/... --swap-partition /dev/...]
-#
-# Sekrety (stdin, kolejne linie):
-#   1) hasło użytkownika
-#   2) hasło roota (tylko dla --root-mode custom; inaczej pusta linia)
-#   3) hasło LUKS (tylko dla --encrypt yes; inaczej pusta linia)
-#
-# Ten program MA PRAWO zniszczyć dane na wskazanym dysku. Uruchamiaj go tylko
-# z poziomu instalatora, po świadomym potwierdzeniu przez użytkownika.
+#   [--root-partition /dev/... --efi-partition /dev/... --swap-partition /dev/...
+#    --boot-partition /dev/...]
 
 set -eu
 
@@ -41,21 +34,92 @@ ROOT_MODE=locked
 ROOT_PART=
 EFI_PART=
 SWAP_PART=
+BOOT_PART=
 TARGET=${LUNA_INSTALL_TARGET:-/mnt/luna-install}
 NEW_ESP=0
 ROOT_DEV=
 MAPPER=luna-root
 TARGET_MOUNTED=0
 LUKS_OPEN=0
+LUKS_UUID=
 
 USER_PASSWORD=
 ROOT_PASSWORD=
 LUKS_PASSPHRASE=
+VALIDATE_ONLY=0
+SYSFS_ROOT=${LUNA_SYSFS_ROOT:-/sys}
 
 say() { printf '%s\n' "$*"; }
 step() { printf 'STEP: %s\n' "$*"; }
 progress() { printf 'PROGRESS: %s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+# Rozwiązuje dowiązania (np. /dev/disk/by-id/...) do właściwej ścieżki /dev.
+canonical_block() {
+    [ -n "$1" ] || { printf '%s' ""; return 0; }
+    readlink -f -- "$1" 2>/dev/null || printf '%s' "$1"
+}
+
+# Nazwa dysku nadrzędnego dla partycji (np. sda dla sda1).
+part_parent() {
+    dev=$1
+    base=$(basename "$dev")
+    if command -v lsblk >/dev/null 2>&1; then
+        parent=$(lsblk -no PKNAME "$dev" 2>/dev/null | head -n1 || true)
+        if [ -n "$parent" ]; then
+            printf '%s' "$parent"
+            return 0
+        fi
+    fi
+    link=$(readlink -f "$SYSFS_ROOT/class/block/$base" 2>/dev/null || true)
+    [ -n "$link" ] || return 1
+    parent=$(basename "$(dirname "$link")")
+    [ -n "$parent" ] || return 1
+    printf '%s' "$parent"
+}
+
+# Wymaga, aby partycja była partycją wskazanego --disk.
+require_part_of_disk() {
+    dev=$1
+    what=$2
+    [ -n "$dev" ] || return 0
+    if [ "$VALIDATE_ONLY" != 1 ]; then
+        [ -b "$dev" ] || die "$what is not a block device: $dev"
+    fi
+    case "$dev" in
+        /dev/*) ;;
+        *) die "$what must be an absolute /dev path: $dev" ;;
+    esac
+    base=$(basename "$dev")
+    [ -e "$SYSFS_ROOT/class/block/$base/partition" ] \
+        || die "$what is not a partition: $dev"
+    parent=$(part_parent "$dev") || die "cannot determine the parent disk of $dev"
+    [ "$parent" = "$(basename "$DISK")" ] \
+        || die "$what $dev does not belong to $DISK"
+}
+
+# Odrzuca partycje będące aktywnym swapem albo montowane jako system/live.
+reject_active_partition() {
+    dev=$1
+    what=$2
+    [ -n "$dev" ] || return 0
+    if awk -v d="$dev" '$1 == d { found = 1 } END { exit found ? 0 : 1 }' \
+            /proc/swaps 2>/dev/null; then
+        die "$what $dev is active swap — refusing to modify it"
+    fi
+    mnt=
+    if command -v findmnt >/dev/null 2>&1; then
+        mnt=$(findmnt -n -o TARGET --source "$dev" 2>/dev/null | head -n1 || true)
+    fi
+    if [ -z "$mnt" ]; then
+        mnt=$(awk -v d="$dev" '$1 == d { print $2; exit }' /proc/mounts 2>/dev/null || true)
+    fi
+    [ -n "$mnt" ] || return 0
+    case "$mnt" in
+        /|/boot|/boot/*|/home|/home/*|/run/live|/run/live/*|/lib/live|/lib/live/*|/run/initramfs|/run/initramfs/*|/live|/live/*)
+            die "$what $dev is in use by $mnt — refusing to modify it" ;;
+    esac
+}
 
 usage() {
     cat <<'EOF'
@@ -87,14 +151,24 @@ while [ "$#" -gt 0 ]; do
         --root-partition)   ROOT_PART=${2:-}; shift 2 ;;
         --efi-partition)    EFI_PART=${2:-}; shift 2 ;;
         --swap-partition)   SWAP_PART=${2:-}; shift 2 ;;
+        --boot-partition)   BOOT_PART=${2:-}; shift 2 ;;
+        --validate-plan)    VALIDATE_ONLY=1; shift ;;
         --help|-h)          usage; exit 0 ;;
         *) die "unknown argument: $1" ;;
     esac
 done
 
-[ "$(id -u)" -eq 0 ] || die "must run as root (use pkexec through luna-installer)"
+[ "$VALIDATE_ONLY" = 1 ] || [ "$(id -u)" -eq 0 ] \
+    || die "must run as root (use pkexec through luna-installer)"
 [ -n "$DISK" ] || die "missing --disk"
-[ -b "$DISK" ] || die "not a block device: $DISK"
+DISK=$(canonical_block "$DISK")
+ROOT_PART=$(canonical_block "$ROOT_PART")
+EFI_PART=$(canonical_block "$EFI_PART")
+SWAP_PART=$(canonical_block "$SWAP_PART")
+BOOT_PART=$(canonical_block "$BOOT_PART")
+if [ "$VALIDATE_ONLY" != 1 ]; then
+    [ -b "$DISK" ] || die "not a block device: $DISK"
+fi
 [ -n "$HOSTNAME_VALUE" ] || die "missing --hostname"
 [ -n "$USERNAME" ] || die "missing --username"
 [ -n "$FULL_NAME" ] || die "missing --full-name"
@@ -119,6 +193,39 @@ case "$TIMEZONE" in *..*|*[!A-Za-z0-9_/+.-]*) die "invalid timezone" ;; esac
 case "$KB_LAYOUT" in *[!A-Za-z0-9_-]*) die "invalid keyboard layout" ;; esac
 case "$KB_VARIANT" in *[!A-Za-z0-9_-]*) die "invalid keyboard variant" ;; esac
 case "$KB_MODEL" in *[!A-Za-z0-9_-]*) die "invalid keyboard model" ;; esac
+[ "${#HOSTNAME_VALUE}" -le 63 ] || die "hostname is too long"
+[ "${#USERNAME}" -le 32 ] || die "username is too long"
+[ "${#LOCALE}" -le 64 ] || die "locale is too long"
+[ "${#TIMEZONE}" -le 128 ] || die "timezone is too long"
+[ "${#FULL_NAME}" -le 64 ] || die "full name is too long (max 64)"
+cr=$(printf '\r')
+nl=$(printf '\nX'); nl=${nl%X}
+tab=$(printf '\t')
+case "$FULL_NAME" in
+    *"$cr"*|*"$nl"*|*"$tab"*|*:*|*,*) die "invalid full name" ;;
+esac
+
+require_part_of_disk "$ROOT_PART" "root partition"
+require_part_of_disk "$EFI_PART" "EFI partition"
+require_part_of_disk "$SWAP_PART" "swap partition"
+require_part_of_disk "$BOOT_PART" "boot partition"
+for pair in "$ROOT_PART:$EFI_PART" "$ROOT_PART:$SWAP_PART" "$ROOT_PART:$BOOT_PART" \
+            "$EFI_PART:$SWAP_PART" "$EFI_PART:$BOOT_PART" "$SWAP_PART:$BOOT_PART"; do
+    a=${pair%%:*}
+    b=${pair#*:}
+    if [ -n "$a" ] && [ -n "$b" ] && [ "$a" = "$b" ]; then
+        die "partition roles must use distinct devices: $a"
+    fi
+done
+reject_active_partition "$ROOT_PART" "root partition"
+reject_active_partition "$EFI_PART" "EFI partition"
+reject_active_partition "$SWAP_PART" "swap partition"
+reject_active_partition "$BOOT_PART" "boot partition"
+
+if [ "$VALIDATE_ONLY" = 1 ]; then
+    say "PLAN-OK"
+    exit 0
+fi
 
 IFS= read -r USER_PASSWORD || USER_PASSWORD=
 IFS= read -r ROOT_PASSWORD || ROOT_PASSWORD=
@@ -132,12 +239,12 @@ if [ "$ENCRYPT" = yes ] && [ -z "$(command -v cryptsetup || true)" ]; then die "
 if [ "$BOOTLOADER" = grub ] && [ -z "$(command -v grub-install || true)" ]; then die "grub-install is required"; fi
 
 BASE=$(basename "$DISK")
-if [ -e "/sys/class/block/$BASE/partition" ]; then
+if [ -e "$SYSFS_ROOT/class/block/$BASE/partition" ]; then
     die "$DISK is a partition, not a whole disk"
 fi
 
-# Wyłącz swap na partycjach wskazanego dysku i odmontuj ewentualne
-# automatyczne montowania (np. z udisks2), chroniąc / oraz nośniki live.
+# Wyłącz swap na partycjach wskazanego dysku i spróbuj odmontować automontowania
+# (np. z udisks2), nie ruszając / ani nośników live.
 for swp in $(awk -v d="$DISK" 'index($1, d) == 1 { print $1 }' /proc/swaps 2>/dev/null || true); do
     swapoff "$swp" >/dev/null 2>&1 || true
 done
@@ -166,13 +273,17 @@ fi
 EFI=0
 [ "$FIRMWARE" = uefi ] && EFI=1
 
+# Czy będziemy tworzyć swapfile (a nie używać partycji swap)?
+USE_SWAPFILE=0
+if [ "$SWAP_SIZE" != "0" ] && [ -z "$SWAP_PART" ]; then USE_SWAPFILE=1; fi
+
 LIVE_ROOT=${LUNA_LIVE_ROOT:-}
 if [ -z "$LIVE_ROOT" ]; then
     for candidate in /run/live/rootfs /lib/live/mount/rootfs /run/initramfs/live/rootfs /live/rootfs; do
-        if [ -d "$candidate/usr" ]; then LIVE_ROOT=$candidate; break; fi
+        if [ -d "$candidate" ]; then LIVE_ROOT=$candidate; break; fi
     done
 fi
-[ -n "$LIVE_ROOT" ] && [ -d "$LIVE_ROOT/usr" ] || LIVE_ROOT=/
+[ -n "$LIVE_ROOT" ] && [ -d "$LIVE_ROOT" ] || LIVE_ROOT=/
 
 wait_for_block() {
     dev=$1
@@ -186,10 +297,6 @@ wait_for_block() {
         i=$((i + 1))
     done
     [ -b "$dev" ]
-}
-
-probe_uuid() {
-    blkid -p -s UUID -o value "$1" 2>/dev/null || blkid -s UUID -o value "$1" 2>/dev/null
 }
 
 part_path() {
@@ -264,16 +371,50 @@ wipe_signatures() {
     fi
 }
 
+gen_uuid() {
+    if [ -r /proc/sys/kernel/random/uuid ]; then
+        cat /proc/sys/kernel/random/uuid
+    else
+        uuidgen
+    fi
+}
+
+hash_password() {
+    if command -v openssl >/dev/null 2>&1; then
+        printf '%s' "$1" | openssl passwd -6 -stdin
+        return 0
+    fi
+    if command -v perl >/dev/null 2>&1; then
+        _salt=$(gen_uuid | cut -c1-16)
+        perl -e 'print crypt($ARGV[0], "\$6\$" . $ARGV[1] . "\$"), "\n"' \
+             "$1" "$_salt"
+        return 0
+    fi
+    return 1
+}
+
+set_password() {
+    _user=$1
+    _hash=$(hash_password "$2") || die "cannot hash password (openssl/perl missing)"
+    [ -n "$_hash" ] || die "empty password hash for $_user"
+    chroot "$TARGET" usermod -p "$_hash" "$_user" >/dev/null 2>&1 \
+        || die "usermod -p failed for $_user"
+    _stored=$(chroot "$TARGET" awk -F: -v u="$_user" '$1==u {print $2}' /etc/shadow 2>/dev/null)
+    case "$_stored" in
+        ''|'!'|'*'|'!*') die "password for $_user was not stored in /etc/shadow" ;;
+    esac
+}
+
 cleanup() {
     set +e
     sync
-    for dir in sys/firmware/efi/efivars dev/pts dev proc sys run boot/efi home; do
+    for dir in sys/firmware/efi/efivars dev/pts dev proc sys run boot/efi boot home swap; do
         if mountpoint -q "$TARGET/$dir" 2>/dev/null; then
-            umount -l "$TARGET/$dir" 2>/dev/null || umount "$TARGET/$dir" 2>/dev/null
+            umount -R "$TARGET/$dir" 2>/dev/null || umount -l "$TARGET/$dir" 2>/dev/null || true
         fi
     done
     if mountpoint -q "$TARGET" 2>/dev/null; then
-        umount -R "$TARGET" 2>/dev/null || umount -l "$TARGET" 2>/dev/null
+        umount -R "$TARGET" 2>/dev/null || umount -l "$TARGET" 2>/dev/null || true
     fi
     if [ "$LUKS_OPEN" = 1 ]; then
         command -v udevadm >/dev/null 2>&1 && udevadm settle --timeout=5 >/dev/null 2>&1 || true
@@ -293,13 +434,16 @@ if [ "$MODE" = erase ]; then
         if [ "$EFI" = "1" ]; then
             sgdisk -n 1:0:+512M -t 1:ef00 -c 1:"LUNA-EFI" \
                    -n 2:0:0 -t 2:8300 -c 2:"LUNA-ROOT" "$DISK" >/dev/null
+            EFI_PART=$(part_path 1)
+            ROOT_PART=$(part_path 2)
+            NEW_ESP=1
         else
             sgdisk -n 1:0:+2M -t 1:ef02 -c 1:"LUNA-BIOS" \
-                   -n 2:0:0 -t 2:8300 -c 2:"LUNA-ROOT" "$DISK" >/dev/null
+                   -n 2:0:+1G -t 2:8300 -c 2:"LUNA-BOOT" \
+                   -n 3:0:0 -t 3:8300 -c 3:"LUNA-ROOT" "$DISK" >/dev/null
+            BOOT_PART=$(part_path 2)
+            ROOT_PART=$(part_path 3)
         fi
-        EFI_PART=$(part_path 1)
-        ROOT_PART=$(part_path 2)
-        if [ "$EFI" = "1" ]; then NEW_ESP=1; fi
     elif command -v parted >/dev/null 2>&1; then
         wipe_signatures "$DISK"
         parted -s "$DISK" mklabel gpt
@@ -311,8 +455,10 @@ if [ "$MODE" = erase ]; then
             NEW_ESP=1
         else
             parted -s "$DISK" mkpart BIOS 1MiB 3MiB set 1 bios_grub on
-            parted -s "$DISK" mkpart LUNA-ROOT ext4 3MiB 100%
-            ROOT_PART=$(part_path 2)
+            parted -s "$DISK" mkpart LUNA-BOOT ext4 3MiB 1027MiB
+            parted -s "$DISK" mkpart LUNA-ROOT ext4 1027MiB 100%
+            BOOT_PART=$(part_path 2)
+            ROOT_PART=$(part_path 3)
         fi
     else
         die "sgdisk or parted is required"
@@ -344,6 +490,13 @@ elif [ "$MODE" = free ]; then
             parted -s "$DISK" set "$num" bios_grub on >/dev/null 2>&1 || true
             free_start=$(( bios_end + 1 ))
         fi
+        boot_end=$(( free_start + 1024 * 1024 * 1024 / 512 - 1 ))
+        [ "$boot_end" -lt "$free_end" ] || die "free space is too small for a /boot partition"
+        num=$(max_partnum)
+        num=$((num + 1))
+        create_partition "$free_start" "$boot_end" ext4 LUNA-BOOT "$num"
+        BOOT_PART=$(part_path "$num")
+        free_start=$(( boot_end + 1 ))
     fi
     [ $(( free_end - free_start )) -ge $(( 20 * 1024 * 1024 * 1024 / 512 )) ] || \
         die "free space is smaller than 20 GiB"
@@ -354,19 +507,11 @@ elif [ "$MODE" = free ]; then
 else
     [ -n "$ROOT_PART" ] || die "manual mode requires --root-partition"
     [ "$EFI" = "1" ] && [ -z "$EFI_PART" ] && die "manual UEFI mode requires --efi-partition"
-    [ -b "$ROOT_PART" ] || die "not a block device: $ROOT_PART"
-    if [ -n "$EFI_PART" ] && [ ! -b "$EFI_PART" ]; then die "not a block device: $EFI_PART"; fi
-    if [ -n "$SWAP_PART" ] && [ ! -b "$SWAP_PART" ]; then die "not a block device: $SWAP_PART"; fi
-    if awk -v p="$ROOT_PART" '$1 == p { found = 1 } END { exit found ? 0 : 1 }' /proc/mounts; then
-        die "$ROOT_PART is mounted"
-    fi
-    if [ -n "$SWAP_PART" ] && { [ "$SWAP_PART" = "$ROOT_PART" ] || [ "$SWAP_PART" = "$EFI_PART" ]; }; then
-        die "swap partition must be different from the root/EFI partitions"
-    fi
     wipe_signatures "$ROOT_PART"
 fi
 
 [ -n "$ROOT_PART" ] && wait_for_block "$ROOT_PART" || die "root partition did not appear"
+[ -z "$BOOT_PART" ] || wait_for_block "$BOOT_PART" || die "boot partition did not appear"
 if [ "$EFI" = "1" ]; then
     [ -n "$EFI_PART" ] && wait_for_block "$EFI_PART" || die "EFI partition did not appear"
 fi
@@ -385,9 +530,11 @@ else
     ROOT_DEV=$ROOT_PART
 fi
 
+ROOT_FS_UUID=$(gen_uuid)
+[ -n "$ROOT_FS_UUID" ] || die "cannot generate a filesystem UUID"
 case "$FILESYSTEM" in
-    ext4)  mkfs.ext4 -F -L LUNA-ROOT "$ROOT_DEV" >/dev/null ;;
-    xfs)   command -v mkfs.xfs >/dev/null 2>&1 || die "mkfs.xfs is required"; mkfs.xfs -f -L LUNA-ROOT "$ROOT_DEV" >/dev/null ;;
+    ext4) mkfs.ext4 -F -L LUNA-ROOT -U "$ROOT_FS_UUID" "$ROOT_DEV" >/dev/null ;;
+    xfs)  command -v mkfs.xfs >/dev/null 2>&1 || die "mkfs.xfs is required"; mkfs.xfs -f -L LUNA-ROOT "$ROOT_DEV" >/dev/null ;;
     btrfs) command -v mkfs.btrfs >/dev/null 2>&1 || die "mkfs.btrfs is required"; mkfs.btrfs -f -L LUNA-ROOT "$ROOT_DEV" >/dev/null ;;
 esac
 
@@ -398,10 +545,30 @@ TARGET_MOUNTED=1
 if [ "$FILESYSTEM" = btrfs ]; then
     btrfs subvolume create "$TARGET/@" >/dev/null
     btrfs subvolume create "$TARGET/@home" >/dev/null
+    if [ "$USE_SWAPFILE" = "1" ]; then
+        # Osobny subwolumen na swapfile: snapshot @ go nie obejmuje, więc
+        # btrfs nie zwróci ETXTBSY („Text file busy”) przy migawce pag.
+        btrfs subvolume create "$TARGET/@swap" >/dev/null
+    fi
+    btrfs subvolume set-default "$TARGET/@" >/dev/null \
+        || die "cannot set @ as the default btrfs subvolume"
     umount "$TARGET"
     mount -o "subvol=@,compress=zstd:1,noatime" "$ROOT_DEV" "$TARGET"
     mkdir -p "$TARGET/home"
     mount -o "subvol=@home,compress=zstd:1,noatime" "$ROOT_DEV" "$TARGET/home"
+    if [ "$USE_SWAPFILE" = "1" ]; then
+        mkdir -p "$TARGET/swap"
+        mount -o "subvol=@swap,compress=zstd:1,noatime" "$ROOT_DEV" "$TARGET/swap"
+    fi
+fi
+if [ -n "$BOOT_PART" ]; then
+    wipe_signatures "$BOOT_PART"
+    BOOT_UUID=$(gen_uuid)
+    [ -n "$BOOT_UUID" ] || die "cannot generate the /boot filesystem UUID"
+    mkfs.ext4 -F -L LUNA-BOOT -O ^64bit,^metadata_csum \
+        -U "$BOOT_UUID" "$BOOT_PART" >/dev/null
+    mkdir -p "$TARGET/boot"
+    mount "$BOOT_PART" "$TARGET/boot"
 fi
 mkdir -p "$TARGET/boot/efi"
 if [ "$EFI" = "1" ]; then
@@ -427,17 +594,15 @@ step "Copying the live system (this can take a while)"
 rsync -aHAX --one-file-system \
     --exclude=/proc --exclude=/sys --exclude=/dev --exclude=/run \
     --exclude=/tmp --exclude=/mnt --exclude=/media --exclude=/lost+found \
-    --exclude=/var/tmp/* --exclude=/swapfile \
+    --exclude=/home/* --exclude=/root/* \
+    --exclude=/var/tmp/* --exclude=/swapfile --exclude=/swap \
+    --exclude=/.pag_snapshots --exclude=/.deployments --exclude=/.pag_staging \
+    --exclude=/etc/luna/live --exclude=/etc/luna/iso-info.json \
     "$LIVE_ROOT"/ "$TARGET"/
 
-if ! ls "$TARGET"/boot/vmlinuz* >/dev/null 2>&1; then
-    for media_boot in /run/live/medium/boot /lib/live/mount/medium/boot /run/initramfs/live/boot /live/image/boot; do
-        if ls "$media_boot"/vmlinuz* >/dev/null 2>&1; then
-            cp -a "$media_boot"/* "$TARGET/boot/" 2>/dev/null || true
-            break
-        fi
-    done
-fi
+# Obraz live nie może zostawić markera live w zainstalowanym systemie — inaczej
+# luna-welcome i instalator dalej uważają go za sesję live.
+rm -f "$TARGET/etc/luna/live" "$TARGET/etc/luna/iso-info.json"
 
 progress 60
 step "Preparing the new system"
@@ -448,46 +613,54 @@ cat > "$TARGET/etc/hosts" <<EOF
 ::1         localhost ip6-localhost ip6-loopback
 EOF
 
-ROOT_UUID=$(probe_uuid "$ROOT_DEV")
+ROOT_UUID=$(blkid -c /dev/null -s UUID -o value "$ROOT_DEV")
 [ -n "$ROOT_UUID" ] || die "cannot read UUID of $ROOT_DEV"
 {
     printf '# /etc/fstab — wygenerowane przez Luna Installer\n'
     if [ "$FILESYSTEM" = btrfs ]; then
         printf 'UUID=%s / btrfs defaults,noatime,compress=zstd:1,subvol=@ 0 1\n' "$ROOT_UUID"
         printf 'UUID=%s /home btrfs defaults,noatime,compress=zstd:1,subvol=@home 0 2\n' "$ROOT_UUID"
+        if [ "$USE_SWAPFILE" = "1" ]; then
+            printf 'UUID=%s /swap btrfs defaults,noatime,compress=zstd:1,subvol=@swap 0 2\n' "$ROOT_UUID"
+        fi
     else
         printf 'UUID=%s / %s defaults 0 1\n' "$ROOT_UUID" "$FILESYSTEM"
     fi
     if [ "$EFI" = "1" ]; then
-        EFI_UUID=$(probe_uuid "$EFI_PART")
-        [ -n "$EFI_UUID" ] || die "cannot read UUID of $EFI_PART"
+        EFI_UUID=$(blkid -c /dev/null -s UUID -o value "$EFI_PART")
         printf 'UUID=%s /boot/efi vfat umask=0077 0 2\n' "$EFI_UUID"
     fi
+    if [ -n "$BOOT_PART" ]; then
+        [ -n "$BOOT_UUID" ] || BOOT_UUID=$(blkid -c /dev/null -s UUID -o value "$BOOT_PART")
+        printf 'UUID=%s /boot ext4 defaults 0 2\n' "$BOOT_UUID"
+    fi
     if [ -n "$SWAP_PART" ]; then
-        SWAP_UUID=$(probe_uuid "$SWAP_PART")
-        [ -n "$SWAP_UUID" ] || die "cannot read UUID of $SWAP_PART"
+        SWAP_UUID=$(blkid -c /dev/null -s UUID -o value "$SWAP_PART")
         printf 'UUID=%s none swap sw 0 0\n' "$SWAP_UUID"
     fi
 } > "$TARGET/etc/fstab"
 
 if [ "$ENCRYPT" = "yes" ]; then
     LUKS_UUID=$(cryptsetup luksUUID "$ROOT_PART")
-    [ -n "$LUKS_UUID" ] || die "cannot read LUKS UUID of $ROOT_PART"
     printf '%s UUID=%s none luks,discard\n' "$MAPPER" "$LUKS_UUID" > "$TARGET/etc/crypttab"
 fi
 
-if [ "$SWAP_SIZE" != "0" ] && [ -z "$SWAP_PART" ]; then
+if [ "$USE_SWAPFILE" = "1" ]; then
     step "Creating ${SWAP_SIZE} GiB swap file"
+    SWAPFILE_PATH="$TARGET/swapfile"
+    if [ "$FILESYSTEM" = btrfs ]; then
+        SWAPFILE_PATH="$TARGET/swap/swapfile"
+    fi
     if [ "$FILESYSTEM" = btrfs ] && command -v btrfs >/dev/null 2>&1; then
-        btrfs filesystem mkswapfile --size "${SWAP_SIZE}g" "$TARGET/swapfile" >/dev/null
+        btrfs filesystem mkswapfile --size "${SWAP_SIZE}g" "$SWAPFILE_PATH" >/dev/null
     else
-        if ! fallocate -l "${SWAP_SIZE}G" "$TARGET/swapfile" 2>/dev/null; then
-            dd if=/dev/zero of="$TARGET/swapfile" bs=1M count=$((SWAP_SIZE * 1024)) status=none
+        if ! fallocate -l "${SWAP_SIZE}G" "$SWAPFILE_PATH" 2>/dev/null; then
+            dd if=/dev/zero of="$SWAPFILE_PATH" bs=1M count=$((SWAP_SIZE * 1024)) status=none
         fi
     fi
-    chmod 600 "$TARGET/swapfile"
-    mkswap "$TARGET/swapfile" >/dev/null
-    printf '/swapfile none swap sw 0 0\n' >> "$TARGET/etc/fstab"
+    chmod 600 "$SWAPFILE_PATH"
+    mkswap "$SWAPFILE_PATH" >/dev/null
+    printf '%s none swap sw 0 0\n' "${SWAPFILE_PATH#"$TARGET"}" >> "$TARGET/etc/fstab"
 fi
 
 mkdir -p "$TARGET/usr/share/zoneinfo"
@@ -529,43 +702,87 @@ if ! grep -q '^XKB_DEFAULT_LAYOUT=' "$TARGET/etc/environment" 2>/dev/null; then
     } >> "$TARGET/etc/environment"
 fi
 
-mount --bind /dev "$TARGET/dev"
-mount --bind /dev/pts "$TARGET/dev/pts"
-mount -t proc proc "$TARGET/proc"
-mount -t sysfs sys "$TARGET/sys"
-mount --bind /run "$TARGET/run"
+mkdir -p "$TARGET/dev" "$TARGET/dev/pts" "$TARGET/proc" "$TARGET/sys" "$TARGET/run"
+mount --bind /dev "$TARGET/dev" || die "cannot bind-mount /dev into $TARGET"
+mount --bind /dev/pts "$TARGET/dev/pts" || die "cannot bind-mount /dev/pts into $TARGET"
+mount -t proc proc "$TARGET/proc" || die "cannot mount /proc in $TARGET"
+mount -t sysfs sys "$TARGET/sys" || die "cannot mount /sys in $TARGET"
+mount --bind /run "$TARGET/run" || die "cannot bind-mount /run into $TARGET"
 
-if [ "$FILESYSTEM" = btrfs ]; then
-    mkdir -p "$TARGET/home"
-    btrfs subvolume list "$TARGET" >/dev/null 2>&1 || true
+# efivars musi być widoczne w chroot, inaczej grub-install/efibootmgr nie
+# zapisze wpisu NVRAM. --removable i tak tworzy awaryjny BOOTX64.EFI, ale
+# montujemy efivars zawsze, gdy firmware go udostępnia.
+if [ -d /sys/firmware/efi/efivars ]; then
+    mkdir -p "$TARGET/sys/firmware/efi/efivars"
+    mount --bind /sys/firmware/efi/efivars "$TARGET/sys/firmware/efi/efivars" \
+        || die "cannot bind-mount efivars into $TARGET"
 fi
 
-GROUPS=""
+# Przed wejściem w chroot upewnij się, że system docelowy jest kompletny:
+# @, @home (btrfs) oraz partycja EFI muszą być podmontowane.
+mountpoint -q "$TARGET" || die "$TARGET is not mounted"
+if [ "$FILESYSTEM" = btrfs ]; then
+    mountpoint -q "$TARGET/home" || die "btrfs @home is not mounted at $TARGET/home"
+    btrfs subvolume list "$TARGET" >/dev/null 2>&1 || true
+else
+    mkdir -p "$TARGET/home"
+fi
+if [ "$EFI" = "1" ]; then
+    mountpoint -q "$TARGET/boot/efi" \
+        || die "EFI partition is not mounted at $TARGET/boot/efi"
+fi
+
+USER_GROUPS=""
 for group in sudo wheel video render input audio networkmanager lp scanner bluetooth; do
     if chroot "$TARGET" getent group "$group" >/dev/null 2>&1; then
-        GROUPS="${GROUPS:+$GROUPS,}$group"
+        USER_GROUPS="${USER_GROUPS:+$USER_GROUPS,}$group"
     fi
 done
 SHELL_BIN=/bin/sh
-if [ -x "$TARGET/bin/bash" ]; then SHELL_BIN=/bin/bash; fi
+if [ -x "$TARGET/bin/zsh" ]; then SHELL_BIN=/bin/zsh; elif [ -x "$TARGET/bin/bash" ]; then SHELL_BIN=/bin/bash; fi
 
 step "Creating user $USERNAME"
-if [ -n "$GROUPS" ]; then
-    chroot "$TARGET" useradd -m -s "$SHELL_BIN" -G "$GROUPS" -c "$FULL_NAME" "$USERNAME"
+# useradd próbuje utworzyć plik skrzynki /var/mail/$USER. Jeśli katalog
+# nadrzędny nie istnieje, kończy się to błędem "No such file or directory".
+mkdir -p "$TARGET/var/mail"
+if [ -d "$TARGET/var/spool" ] && [ ! -e "$TARGET/var/spool/mail" ] \
+        && [ ! -L "$TARGET/var/spool/mail" ]; then
+    mkdir -p "$TARGET/var/spool/mail"
+fi
+if [ -n "$USER_GROUPS" ]; then
+    chroot "$TARGET" useradd -m -s "$SHELL_BIN" -G "$USER_GROUPS" -c "$FULL_NAME" "$USERNAME"
 else
     chroot "$TARGET" useradd -m -s "$SHELL_BIN" -c "$FULL_NAME" "$USERNAME"
 fi
-printf '%s:%s\n' "$USERNAME" "$USER_PASSWORD" | chroot "$TARGET" chpasswd
+
+_have=$(chroot "$TARGET" id -nG "$USERNAME" 2>/dev/null || true)
+case " $_have " in
+    *" root "*) die "user $USERNAME was added to the root group (GROUPS collision?)" ;;
+esac
+if [ -n "$USER_GROUPS" ]; then
+    _old_ifs=$IFS
+    IFS=',
+    '
+    for _g in $USER_GROUPS; do
+        [ -n "$_g" ] || continue
+        case " $_have " in
+            *" $_g "*) ;;
+            *) die "user $USERNAME is not in group $_g" ;;
+        esac
+    done
+    IFS=$_old_ifs
+fi
+set_password "$USERNAME" "$USER_PASSWORD"
 
 case "$ROOT_MODE" in
     locked)
         chroot "$TARGET" passwd -l root >/dev/null 2>&1 || true
         ;;
     same)
-        printf 'root:%s\n' "$USER_PASSWORD" | chroot "$TARGET" chpasswd
+        set_password root "$USER_PASSWORD"
         ;;
     custom)
-        printf 'root:%s\n' "$ROOT_PASSWORD" | chroot "$TARGET" chpasswd
+        set_password root "$ROOT_PASSWORD"
         ;;
 esac
 
@@ -628,29 +845,115 @@ if [ "$UPDATE" = "yes" ]; then
     [ "$update_ok" = 0 ] || say "Warning: the system update reported errors."
 fi
 
-progress 80
-if [ "$BOOTLOADER" = "grub" ]; then
-    step "Installing GRUB"
-    chroot "$TARGET" sh -c 'command -v grub-install' >/dev/null 2>&1 || die "grub-install is missing in the live system"
-    if [ "$EFI" = "1" ]; then
-        chroot "$TARGET" grub-install --target=x86_64-efi \
-            --efi-directory=/boot/efi --bootloader-id=Luna --recheck
-    else
-        chroot "$TARGET" grub-install --target=i386-pc --recheck "$DISK"
-    fi
-    chroot "$TARGET" sh -c 'command -v grub-mkconfig >/dev/null 2>&1 && grub-mkconfig -o /boot/grub/grub.cfg' || true
-else
-    step "Skipping the boot loader (requested)"
-fi
-
-progress 92
+progress 78
 step "Refreshing the initial ramdisk"
-if chroot "$TARGET" sh -c 'command -v update-initramfs' >/dev/null 2>&1; then
+if chroot "$TARGET" sh -c 'command -v pagan-initramfs' >/dev/null 2>&1; then
+    chroot "$TARGET" pagan-initramfs
+elif chroot "$TARGET" sh -c 'command -v update-initramfs' >/dev/null 2>&1; then
     chroot "$TARGET" update-initramfs -u
 elif chroot "$TARGET" sh -c 'command -v mkinitcpio' >/dev/null 2>&1; then
     chroot "$TARGET" mkinitcpio -P
 elif chroot "$TARGET" sh -c 'command -v dracut' >/dev/null 2>&1; then
-    chroot "$TARGET" dracut -f
+    if [ "$ENCRYPT" = "yes" ]; then
+        chroot "$TARGET" dracut -f --add crypt
+    else
+        chroot "$TARGET" dracut -f
+    fi
+fi
+
+progress 84
+if [ "$BOOTLOADER" = "grub" ]; then
+    if [ "$EFI" = "1" ]; then
+        step "Installing GRUB (UEFI)"
+        chroot "$TARGET" sh -c 'command -v grub-install' >/dev/null 2>&1 \
+            || die "grub-install is missing in the live system"
+        # --removable zapisuje także /boot/efi/EFI/BOOT/BOOTX64.EFI, więc
+        # system wystartuje nawet gdy wpis NVRAM (efibootmgr) się nie zapisze.
+        chroot "$TARGET" grub-install --target=x86_64-efi \
+            --efi-directory=/boot/efi --bootloader-id=PaganOS --recheck --removable
+        if [ "$ENCRYPT" = "yes" ]; then
+            [ -n "$LUKS_UUID" ] || LUKS_UUID=$(cryptsetup luksUUID "$ROOT_PART")
+            CMDLINE="cryptdevice=UUID=$LUKS_UUID:$MAPPER root=/dev/mapper/$MAPPER"
+            if [ -f "$TARGET/etc/default/grub" ]; then
+                if grep -q '^GRUB_CMDLINE_LINUX=' "$TARGET/etc/default/grub"; then
+                    existing=$(sed -n -e 's/^GRUB_CMDLINE_LINUX="\(.*\)"$/\1/p' -e "s/^GRUB_CMDLINE_LINUX='\(.*\)'$/\1/p" "$TARGET/etc/default/grub")
+                    if [ -n "$existing" ]; then
+                        new_cmdline="$existing $CMDLINE"
+                    else
+                        new_cmdline="$CMDLINE"
+                    fi
+                    sed -i "s|^GRUB_CMDLINE_LINUX=.*|GRUB_CMDLINE_LINUX=\"$new_cmdline\"|" "$TARGET/etc/default/grub"
+                else
+                    printf 'GRUB_CMDLINE_LINUX="%s"\n' "$CMDLINE" >> "$TARGET/etc/default/grub"
+                fi
+            else
+                mkdir -p "$TARGET/etc/default"
+                printf 'GRUB_CMDLINE_LINUX="%s"\n' "$CMDLINE" > "$TARGET/etc/default/grub"
+            fi
+        fi
+        chroot "$TARGET" sh -c 'command -v grub-mkconfig >/dev/null 2>&1 && grub-mkconfig -o /boot/grub/grub.cfg' || true
+    else
+        step "Installing EXTLINUX (BIOS)"
+
+        SYS_DIR=
+        for d in /usr/libexec/luna/syslinux /usr/lib/syslinux; do
+            [ -f "$d/ldlinux.c32" ] && { SYS_DIR=$d; break; }
+        done
+        [ -n "$SYS_DIR" ] || die "extlinux payload missing (ldlinux.c32 in the live image)"
+
+        EXTLINUX_BIN=
+        for b in "$SYS_DIR/extlinux" /usr/sbin/extlinux /usr/bin/extlinux /sbin/extlinux; do
+            [ -x "$b" ] && { EXTLINUX_BIN=$b; break; }
+        done
+        [ -n "$EXTLINUX_BIN" ] || die "extlinux binary missing in the live image"
+
+        KVER=$(ls -1 "$TARGET"/boot/vmlinuz-* 2>/dev/null | sed 's|.*/vmlinuz-||' \
+               | sed '/^linux$/d' | sort -V | tail -n1)
+        [ -n "$KVER" ] || die "no /boot/vmlinuz-<version> in $TARGET"
+        INITRD_NAME="initramfs-$KVER.img"
+        [ -f "$TARGET/boot/$INITRD_NAME" ] || INITRD_NAME="initrd.img-$KVER"
+        [ -f "$TARGET/boot/$INITRD_NAME" ] && INITRD_REF="/$INITRD_NAME" || INITRD_REF="/initramfs.img"
+        [ -f "$TARGET/boot${INITRD_REF}" ] || die "no initramfs for kernel $KVER"
+
+        mkdir -p "$TARGET/boot/extlinux"
+        for f in ldlinux.c32 libcom32.c32 libutil.c32 menu.c32; do
+            [ -f "$SYS_DIR/$f" ] && cp -f "$SYS_DIR/$f" "$TARGET/boot/extlinux/"
+        done
+        "$EXTLINUX_BIN" --install "$TARGET/boot/extlinux" \
+            || die "extlinux --install failed"
+        [ -s "$TARGET/boot/extlinux/ldlinux.sys" ] \
+            || die "extlinux did not write ldlinux.sys to the /boot partition"
+        [ -s "$TARGET/boot/extlinux/ldlinux.c32" ] \
+            || die "ldlinux.c32 missing in /boot/extlinux (BIOS boot would fail)"
+        EXTLINUX_APPEND="root=UUID=$ROOT_UUID rw quiet"
+        if [ "$ENCRYPT" = "yes" ]; then
+            [ -n "$LUKS_UUID" ] || LUKS_UUID=$(cryptsetup luksUUID "$ROOT_PART")
+            CMDLINE="cryptdevice=UUID=$LUKS_UUID:$MAPPER root=/dev/mapper/$MAPPER"
+            EXTLINUX_APPEND="$CMDLINE rw quiet"
+        fi
+        cat > "$TARGET/boot/extlinux/extlinux.conf" <<EOF
+DEFAULT pagan
+PROMPT 0
+TIMEOUT 30
+LABEL pagan
+  LINUX /vmlinuz-$KVER
+  INITRD $INITRD_REF
+  APPEND $EXTLINUX_APPEND
+EOF
+
+        if [ -f "$SYS_DIR/gptmbr.bin" ]; then
+            dd if="$SYS_DIR/gptmbr.bin" of="$DISK" bs=440 count=1 conv=notrunc 2>/dev/null
+        fi
+        if [ -n "$BOOT_PART" ]; then
+            PARTNUM=${BOOT_PART#"$DISK"}
+        else
+            PARTNUM=${ROOT_PART#"$DISK"}
+        fi
+        PARTNUM=${PARTNUM#p}
+        [ -n "$PARTNUM" ] && sgdisk -A "$PARTNUM:set:2" "$DISK" >/dev/null 2>&1 || true
+    fi
+else
+    step "Skipping the boot loader (requested)"
 fi
 
 sync
